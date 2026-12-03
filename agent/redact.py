@@ -16,7 +16,7 @@ from urllib.parse import unquote_plus
 # Shared with agent/file_safety's read-block list so the two defenses can't
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
-from agent.redact_approval_display import PURE_REFERENCE_RE, SHELL_COMMAND_DISPLAY, redact_shell_tail, split_shell_value
+from agent.redact_approval_display import PURE_REFERENCE_RE, SHELL_COMMAND_DISPLAY, redact_display_text, redact_shell_tail, redact_substitution_value, split_shell_value
 from agent.redact_approval_display import sanitize_command_for_display  # re-exported: callers import it from agent.redact
 from agent.redact_command_segments import _command_segments
 from agent.redact_connstr import _CONNSTR_GATE, _CONNSTR_SECRET_KEY_RE, _KV_CONNSTR_GATE_RE, _redact_kv_connection_strings
@@ -927,7 +927,7 @@ def redact_approval_display(text: str | None, *, force: bool = False, prose: boo
     """Secret redaction plus :func:`sanitize_command_for_display`, for every approval surface."""
     token = SHELL_COMMAND_DISPLAY.set(not prose)
     try:
-        redacted = redact_sensitive_text(str(text or ""), force=force)
+        redacted = redact_sensitive_text(str(text or ""), force=force) if prose else redact_display_text(str(text or ""), force, redact_sensitive_text, _mask_token, lambda s: _redact_cli_secrets(_redact_assignments(s), _mask_token), (_CLI_SECRET_FLAG_RE, _CLI_LOGIN_P_RE))
     finally:
         SHELL_COMMAND_DISPLAY.reset(token)
     return sanitize_command_for_display(redacted, prose=prose)
@@ -960,8 +960,9 @@ def _mask_flag_value(match: "re.Match[str]", mask=None) -> str:
     value, tail = match.group("value"), ""
     if match.re is _CLI_SECRET_FLAG_RE or match.re is _CLI_LOGIN_P_RE:
         value, tail = split_shell_value(value)
-        if tail:  # the tail is the next command: its own assignments still need masking
-            tail = redact_shell_tail(tail, _redact_assignments)
+        if tail:  # the tail is the next command: its segments get the assignment and flag
+            # passes (pass order gives an assignment tail the flag pass for free; a flag tail never would).
+            tail = redact_shell_tail(tail, lambda s: _redact_cli_secrets(_redact_assignments(s, mask_nonreusable=mask is _mask_token_nonreusable), mask))
     start = match.start("value") - match.start(0)
     end = match.end("value") - match.start(0)
     keep = match.group(0)[:start] + value + tail + match.group(0)[end:]
@@ -984,6 +985,10 @@ def _mask_flag_value(match: "re.Match[str]", mask=None) -> str:
             return keep
         if _is_flag_path_reference(match.group("flag"), stripped):
             return keep
+    if "$(" in stripped and SHELL_COMMAND_DISPLAY.get():
+        shown = redact_substitution_value(value, mask or _mask_token, lambda s: _redact_cli_secrets(_redact_assignments(s, mask_nonreusable=mask is _mask_token_nonreusable), mask))
+        if shown is not None:
+            return match.group(0)[:start] + shown + tail + match.group(0)[end:]
     masked = (mask or _mask_token)(stripped)
     return match.group(0)[:start] + masked + tail + match.group(0)[end:]
 
