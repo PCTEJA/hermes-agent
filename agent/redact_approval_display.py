@@ -103,6 +103,320 @@ def split_shell_value(value: str) -> tuple[str, str]:
     return value, ""
 
 
+# A flag value may be one shell word built around a substitution, an expansion or a
+# backtick span: the span itself contains spaces (``--password=$(cat /tmp/pw)``), so a
+# plain ``\S+`` capture stops inside it and the fragment after the space leaks while the
+# command hides. The span patterns are bounded (one nesting level, quotes inside) and a
+# word run never crosses a glued ``;--flag`` boundary, which the flag regex's tail group
+# captures instead. A value with no span in it falls through to the plainer alternatives.
+_SPAN_INNER = r"(?:\\[\s\S]|[^()\\'\"]|'(?:\\[\s\S]|[^'\\])*'|\"(?:\\[\s\S]|[^\"\\])*\")"
+_SPAN_VALUE = (rf"(?:\$\((?:{_SPAN_INNER}|\((?:{_SPAN_INNER})*\))*\)"
+               r"|\$\{(?:\\[\s\S]|[^{}\\]|\{(?:\\[\s\S]|[^{}\\])*\})*\}"
+               r"|`(?:\\[\s\S]|[^`\\])*`)")
+_WORD_RUN = r"(?:(?![;|&]-{1,2}[A-Za-z]|\$\(|\$\{|`)[^\s'\"])*"
+_WORD_RUN1 = r"(?:(?![;|&]-{1,2}[A-Za-z]|\$\(|\$\{|`)[^\s'\"])+"
+SHELL_SPAN_WORD_PATTERN = (rf"(?:{_WORD_RUN}{_SPAN_VALUE}"
+                           rf"(?:{_SPAN_VALUE}|\"(?:\\[\s\S]|[^\"\\]){{1,512}}+\"|'(?:'\\''|[^']){{1,512}}+'|{_WORD_RUN1})*)")
+
+
+def tail_segment_fn(redact_assignments: Callable[[str], str], redact_cli_secrets: Callable[[str], str],
+                    mask, mask_nonreusable: bool) -> Callable[[str], str]:
+    """The shell-tail composite: assignment passes, then flag passes, the
+    main-text order, so a secret flag glued after a separator (``;--token …``)
+    masks as well as an assignment does."""
+    return lambda s: redact_cli_secrets(redact_assignments(s, mask_nonreusable=mask_nonreusable), mask)
+
+
+_SPAN_ASSIGN_RE = re.compile(r"(?P<key>[A-Za-z0-9_.\-]{1,60})[ \t]*=[ \t]*(?P<value>\S+)")
+
+
+def mask_unclosed_span_assignments(text: str, mask: Callable[[str], str],
+                                   should_redact: Callable[[str, str], bool]) -> str:
+    """Mask an assignment value that a ``\\S+`` capture truncates inside an
+    unclosed quote or ``$(…)``/``${…}`` span (``DB_PASSWORD=${UNSET:-abc;
+    HiddenTail}``): the span's remainder is not part of any regex match, so no
+    substitution callback can consume it — this scan walks the text itself and
+    masks the whole extended value when ``should_redact`` names the key a
+    credential. Approval surfaces only; elsewhere the text is returned as-is."""
+    if not SHELL_COMMAND_DISPLAY.get():
+        return text
+    out, cursor = [], 0
+    for m in _SPAN_ASSIGN_RE.finditer(text):
+        if m.start("value") < cursor:
+            continue
+        if m.group("key").startswith("-"):
+            continue  # a flag, not an assignment: the flag pass shows its substitutions
+        extended = extend_unclosed_shell_value(m.group("value"), text[m.end():])
+        if extended is None or not should_redact(m.group("key"), extended):
+            continue
+        out.append(text[cursor:m.start("value")])
+        out.append(mask(extended))
+        cursor = m.end() + len(extended) - len(m.group("value"))
+    if not out:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _shell_span_end(text: str, start: int) -> int:
+    """End index (just past the matching closer) of the ``$(…)`` or ``${…}``
+    starting at ``start``; ``len(text)`` when it never closes. Quotes and
+    nested frames nest; a bare ``(`` inside a paren frame nests too, a bare
+    ``{`` opens nothing."""
+    stack = [")" if text[start + 1] == "(" else "}"]
+    quote, i = "", start + 2
+    while i < len(text) and stack:
+        c = text[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"`":
+            quote = c
+        elif c == "$" and text[i + 1:i + 2] == "(":
+            stack.append(")")
+            i += 1
+        elif c == "$" and text[i + 1:i + 2] == "{":
+            stack.append("}")
+            i += 1
+        elif stack[-1] == ")" and c == "(":
+            stack.append(")")
+        elif c == stack[-1]:
+            stack.pop()
+        i += 1
+    return i
+
+
+def extend_unclosed_shell_value(value: str, rest: str) -> str | None:
+    """``value`` extended through the end of its shell span, or ``None`` when
+    ``value`` is already whole. An assignment value stops at the first space,
+    even inside a quote or a ``$(…)``/``${…}`` frame, so
+    ``${UNSET:-abc; HiddenTail}`` reaches the masking pass as
+    ``${UNSET:-abc;`` and its tail would stay visible; the span continues in
+    ``rest`` (the text after the match) and masking has to cover all of it.
+    A span that never closes runs to the end of its line."""
+    def scan(text: str, quote: str, stack: list, stop: bool, guard: bool = False) -> tuple[str, list, int, bool]:
+        i, crossed = 0, False
+        while i < len(text):
+            c = text[i]
+            if c == "\\" and quote != "'":
+                i += 2
+                continue
+            if quote:
+                quote = "" if c == quote else quote
+            elif c in "'\"`":
+                quote = c
+            elif c == "$" and text[i + 1:i + 2] in ("(", "{"):
+                if guard and crossed:
+                    return quote, stack, i, True  # the open span starts a later command, not this value
+                stack.append(")" if text[i + 1] == "(" else "}")
+                i += 1
+            elif guard and not stack and c in ";|&":
+                crossed = True  # a depth-0 separator ends the value proper
+            elif stack and stack[-1] == ")" and c == "(":
+                stack.append(")")
+            elif stack and c == stack[-1]:
+                stack.pop()
+            i += 1
+            if stop and not stack and not quote:
+                break
+        return quote, stack, i, False
+
+    quote, stack, _, crossed = scan(value, "", [], False, guard=True)
+    if crossed or not stack:
+        return None  # only a span frame opened inside the value extends it: a bare open
+        # quote does not, and extending across either would swallow the next command
+    quote, stack, j, _ = scan(rest, quote, stack, True)
+    if stack or quote:
+        nl = rest.find("\n")
+        return value + (rest if nl < 0 else rest[:nl])
+    return value + rest[:j]
+
+
+def _mask_literal_run(text: str, mask: Callable[[str], str]) -> str:
+    return mask(text) if any(ch.isalnum() for ch in text) else text
+
+
+def _mask_glued_text(run: str, mask: Callable[[str], str]) -> str:
+    """Mask the literal runs of a fragment glued to a substitution: variable
+    references in it stay as written, the literal credential text masks."""
+    if not run or PURE_REFERENCE_RE.fullmatch(run):
+        return run
+    out, i = [], 0
+    for m in re.finditer(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})", run):
+        out.append(_mask_literal_run(run[i:m.start()], mask))
+        out.append(m.group())
+        i = m.end()
+    out.append(_mask_literal_run(run[i:], mask))
+    return "".join(out)
+
+
+def _shell_word_spans(text: str) -> list[tuple[int, int, str]]:
+    """``(start, end, word)`` for each shell word of ``text``: whitespace
+    inside quotes and ``$(…)``/``${…}`` spans does not split a word."""
+    words, i, start, quote = [], 0, None, ""
+    while i < len(text):
+        c = text[i]
+        if start is None:
+            if c in " \t":
+                i += 1
+                continue
+            start = i
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "$" and text[i + 1:i + 2] in ("(", "{"):
+            i = _shell_span_end(text, i)
+            continue
+        elif c in " \t":
+            words.append((start, i, text[start:i]))
+            start = None
+        i += 1
+    if start is not None:
+        words.append((start, len(text), text[start:]))
+    return words
+
+
+def _redact_substitution_segment(segment: str, mask: Callable[[str], str],
+                                 redact_segment: Callable[[str], str], depth: int) -> str:
+    """Redact one command segment inside a substitution: assignments and flags
+    mask through ``redact_segment``; a literal handed to ``echo``/``printf`` is
+    the value the substitution produces, so it masks too; nested substitutions
+    keep their structure through :func:`redact_substitution_value`."""
+    segment = redact_segment(segment)
+    words = _shell_word_spans(segment)
+    idx = 0
+    while idx < len(words) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[idx][2]):
+        idx += 1
+    if idx >= len(words):
+        return segment
+    if words[idx][2].strip("'\"") not in ("echo", "printf"):
+        shown = redact_substitution_value(segment, mask, redact_segment, depth + 1)
+        return shown if shown is not None else segment
+    replacements, seen_arg = [], False
+    for start, end, word in words[idx + 1:]:
+        if not seen_arg and re.fullmatch(r"-[a-zA-Z]+|--", word):
+            continue
+        seen_arg = True
+        if "$(" in word or "`" in word:
+            shown = redact_substitution_value(word, mask, redact_segment, depth + 1)
+            if shown is not None:
+                replacements.append((start, end, shown))
+        elif word[:1] in ("'", '"') and len(word) > 1:
+            inner = word[1:-1] if word[-1] == word[0] else word[1:]
+            if not PURE_REFERENCE_RE.fullmatch(inner):
+                masked = _mask_literal_run(inner, mask)
+                if masked != inner:
+                    replacements.append((start, end, word[0] + masked + (word[0] if word[-1] == word[0] else "")))
+        elif not PURE_REFERENCE_RE.fullmatch(word):
+            masked = _mask_literal_run(word, mask)
+            if masked != word:
+                replacements.append((start, end, masked))
+    for start, end, shown in reversed(replacements):
+        segment = segment[:start] + shown + segment[end:]
+    return segment
+
+
+def _redact_substitution_inner(inner: str, mask: Callable[[str], str],
+                               redact_segment: Callable[[str], str], depth: int) -> str:
+    parts, rest = [], inner
+    while rest:
+        i = 0
+        while i < len(rest) and rest[i] in ";|&)":
+            i += 1
+        parts.append(rest[:i])
+        rest = rest[i:]
+        if not rest:
+            break
+        segment, rest = split_shell_value(rest)
+        parts.append(_redact_substitution_segment(segment, mask, redact_segment, depth))
+    return "".join(parts)
+
+
+def redact_substitution_value(value: str, mask: Callable[[str], str],
+                              redact_segment: Callable[[str], str], depth: int = 0) -> str | None:
+    """Show a flag value that carries a ``$(…)`` or backtick substitution with
+    its executable structure visible: masking the whole value would hide the
+    command that runs, the same failure as a swallowed separator. Only literal
+    credential text masks — inside the substitution, glued around it, and in a
+    value-carrying expansion beside it. ``None`` when the value holds no
+    substitution that would run (one inside single quotes is literal text), so
+    the caller masks it whole."""
+    if depth > 3 or ("$(" not in value and "`" not in value):
+        return None
+    out, buf, i, quote, found = [], [], 0, "", False
+
+    def flush() -> None:
+        if buf:
+            out.append(_mask_glued_text("".join(buf), mask))
+            buf.clear()
+
+    while i < len(value):
+        c = value[i]
+        if c == "\\" and quote != "'":
+            buf.append(value[i:i + 2])
+            i += 2
+            continue
+        if quote == "'":
+            buf.append(c)
+            if c == "'":
+                quote = ""
+            i += 1
+            continue
+        if c == "'" and not quote:
+            flush()
+            out.append(c)
+            quote = "'"
+            i += 1
+            continue
+        if c == '"':
+            flush()
+            out.append(c)
+            quote = "" if quote == '"' else '"'
+            i += 1
+            continue
+        if c == "$" and value[i + 1:i + 2] == "(":
+            flush()
+            found = True
+            end = _shell_span_end(value, i)
+            # A span that never closes is a shell syntax error: nothing in it
+            # runs, so the whole remainder is value text for the caller to mask.
+            if not (end > i + 2 and value[end - 1] == ")"):
+                return None
+            inner = value[i + 2:end - 1]
+            out.append("$(" + _redact_substitution_inner(inner, mask, redact_segment, depth) + ")")
+            i = end
+            continue
+        if c == "`":
+            flush()
+            found = True
+            j = i + 1
+            while j < len(value) and not (value[j] == "`" and value[j - 1] != "\\"):
+                j += 1
+            if j >= len(value):
+                return None  # unclosed backtick: same rule as an unclosed ``$(``
+            inner = value[i + 1:j]
+            out.append("`" + _redact_substitution_inner(inner, mask, redact_segment, depth) + "`")
+            i = j + 1
+            continue
+        if c == "$" and value[i + 1:i + 2] == "{":
+            flush()
+            end = _shell_span_end(value, i)
+            span = value[i:end]
+            out.append(span if PURE_REFERENCE_RE.fullmatch(span) else mask(span))
+            i = end
+            continue
+        buf.append(c)
+        i += 1
+    flush()
+    return "".join(out) if found else None
+
+
 # A partial mask (``$(cat{...rd!x``) would cut an expansion or quote open and a later pass would
 # read the next command as part of it, so on an approval surface such a value masks whole.
 SHELL_SYNTAX_CHARS = frozenset("$`'\"(){}\\")

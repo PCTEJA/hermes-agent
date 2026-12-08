@@ -107,6 +107,50 @@ def test_approval_card_masks_a_long_chain_joined_by_double_ampersands():
     assert "SecretValue" not in out, out
 
 
+def test_approval_card_keeps_a_substitution_flag_value_visible():
+    # The substitution is where the value comes from: the approver has to see
+    # the command that runs, not a mask with a fragment of its argument after it.
+    assert redact_approval_display("mysql --password=$(cat /tmp/pw)", force=True) == "mysql --password=$(cat /tmp/pw)"
+    assert redact_approval_display("mysql --password=$(id>/tmp/x)", force=True) == "mysql --password=$(id>/tmp/x)"
+    assert redact_approval_display("mysql --password=$(cat /tmp/pw); rm -rf build", force=True) == "mysql --password=$(cat /tmp/pw); rm -rf build"
+
+
+@pytest.mark.parametrize("text", [
+    f"mysql --password=$(echo {S})",
+    f"mysql --password=$(printf {S})",
+    f'mysql --password="$(echo {S})"',
+    f"mysql --password=`echo {S}`",
+    f"mysql --password=$(echo $(printf {S}))",
+    f"mysql --password={S}$(cat /tmp/pw)",
+    f"mysql --password=$(cat /tmp/pw){S}",
+    f"mysql --password=$(cat a)X$(echo {S})",
+])
+def test_approval_card_masks_literal_text_in_and_around_a_substitution(text):
+    out = redact_approval_display(text, force=True)
+    assert S not in out, out
+
+
+def test_approval_card_masks_a_second_flag_glued_after_a_separator():
+    # The first flag's value capture eats the separator and the second flag's
+    # name, so the second value has to be masked as part of the same match.
+    for text in ("mysql --password First9Secret;--token Second9Secret",
+                 "mysql --password=First9Secret;--token Second9Secret",
+                 "mysql --password=First9Secret&&--token=Second9Secret",
+                 "export DB_PASSWORD=First9Secret;--token Second9Secret"):
+        out = redact_approval_display(text, force=True)
+        assert "First9Secret" not in out and "Second9Secret" not in out, out
+
+
+def test_approval_card_never_leaks_a_spaced_tail_inside_an_expansion():
+    # The ``; `` sits inside ``${...}``: the assignment value capture stops at
+    # the space, so the tail is part of the value even though no regex match
+    # covers it.
+    for text in ("export DB_PASSWORD=${UNSET:-abc; HiddenTail}",
+                 "export DB_PASSWORD=${UNSET; HiddenTail}"):
+        out = redact_approval_display(text, force=True)
+        assert "HiddenTail" not in out and "abc" not in out, out
+
+
 def test_approval_card_masks_a_flag_value_expansion_default():
     # ``${UNSET:-…}`` is not a variable reference: the literal is the value when unset.
     out = redact_approval_display("mysql --password=${UNSET:-LiteralSecret}", force=True)

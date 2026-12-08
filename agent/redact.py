@@ -16,8 +16,8 @@ from urllib.parse import unquote_plus
 # Shared with agent/file_safety's read-block list so the two defenses can't
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
-from agent.redact_approval_display import PURE_REFERENCE_RE, SHELL_COMMAND_DISPLAY, SHELL_SYNTAX_CHARS
-from agent.redact_approval_display import redact_shell_tail, split_shell_value
+from agent.redact_approval_display import PURE_REFERENCE_RE, SHELL_COMMAND_DISPLAY, SHELL_SPAN_WORD_PATTERN, SHELL_SYNTAX_CHARS, mask_unclosed_span_assignments
+from agent.redact_approval_display import redact_shell_tail, redact_substitution_value, split_shell_value, tail_segment_fn
 from agent.redact_approval_display import sanitize_command_for_display  # re-exported: callers import it from agent.redact
 from agent.redact_command_segments import _command_segments
 from agent.redact_connstr import _CONNSTR_GATE, _CONNSTR_SECRET_KEY_RE, _KV_CONNSTR_GATE_RE, _redact_kv_connection_strings
@@ -241,8 +241,8 @@ _ENV_ASSIGN_RE = re.compile(rf"([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0
 # ``'\''`` splice, and either may span a newline. The body is capped and possessive: an
 # unterminated or over-long quote masks through the end of its line instead of only its
 # first word, and never rescans the rest of the text from every flag.
-_QUOTED_FLAG_VALUE = (r"\"(?:\\[\s\S]|[^\"\\]){1,512}+\"|'(?:'\\''|[^']){1,512}+'"
-                      r"|[\"'][^\n]*+|\S+")
+_QUOTED_FLAG_VALUE = (r"\"(?:\\[\s\S]|[^\"\\]){1,512}+\"|'(?:'\\''|[^']){1,512}+'" rf"|{SHELL_SPAN_WORD_PATTERN}"
+                      r"|[\"'][^\n]*+|" r"(?:(?![;|&]-{1,2}[A-Za-z])\S)+")
 _CLI_SECRET_FLAG_NAMES = (r"(?:password|passwd|passphrase|pass|token|api[-_]?key|apikey"
                           r"|client[-_]?secret|access[-_]?key|account[-_]?key|auth[-_]?token|session[-_]?token"
                           r"|secret|bearer|credential)s?")
@@ -251,7 +251,8 @@ _CLI_SECRET_FLAG_RE = re.compile(
     # a flag there (``run(a)--token=x``), and either form does after ``,;/`` (``a,-token x``).
     rf"(?P<flag>(?:(?<![\w-])--|(?<![\w\-)}}\]])-){_CLI_SECRET_FLAG_NAMES})"
     r"(?P<sep>\s*=|\s+)"
-    rf"(?P<value>{_QUOTED_FLAG_VALUE})",
+    rf"(?P<value>{_QUOTED_FLAG_VALUE})"
+    rf"(?P<tail>(?:[;|&]{{1,2}}(?:--?{_CLI_SECRET_FLAG_NAMES})(?:\s*=|\s+)(?:{_QUOTED_FLAG_VALUE}))*)",
     re.IGNORECASE,
 )
 _CLI_LOGIN_P_RE = re.compile(
@@ -961,10 +962,11 @@ def _mask_flag_value(match: "re.Match[str]", mask=None) -> str:
     value, tail = match.group("value"), ""
     if match.re is _CLI_SECRET_FLAG_RE or match.re is _CLI_LOGIN_P_RE:
         value, tail = split_shell_value(value)
-        if tail:  # the tail is the next command: its own assignments still need masking
-            tail = redact_shell_tail(tail, _redact_assignments)
+        tail += match.group("tail") if match.re is _CLI_SECRET_FLAG_RE else ""
+        if tail:  # the tail is the next command: its own secrets still need masking
+            tail = redact_shell_tail(tail, tail_segment_fn(_redact_assignments, _redact_cli_secrets, mask, mask is _mask_token_nonreusable))
     start = match.start("value") - match.start(0)
-    end = match.end("value") - match.start(0)
+    end = (match.end() if match.re is _CLI_SECRET_FLAG_RE else match.end("value")) - match.start(0)
     keep = match.group(0)[:start] + value + tail + match.group(0)[end:]
     stripped = value.strip("'\"")
     if not stripped or _is_redaction_marker(match, stripped.strip()):
@@ -986,6 +988,8 @@ def _mask_flag_value(match: "re.Match[str]", mask=None) -> str:
         if _is_flag_path_reference(match.group("flag"), stripped):
             return keep
     masked = (mask or _mask_token)(stripped)
+    if SHELL_COMMAND_DISPLAY.get() and ("$(" in value or "`" in value):
+        masked = redact_substitution_value(value, mask or _mask_token, tail_segment_fn(_redact_assignments, _redact_cli_secrets, mask, mask is _mask_token_nonreusable)) or masked
     return match.group(0)[:start] + masked + tail + match.group(0)[end:]
 
 
@@ -1292,8 +1296,8 @@ def _assignment_sub(render, *, check_keyword: bool):
         if m.end(len(groups)) == m.end():  # the value ends the match: a shell separator may trail it
             head, raw_tail = split_shell_value(groups[-1])
             groups = groups[:-1] + (head,)
-            if raw_tail:  # the tail is the next command: its own assignments still need masking
-                tail = redact_shell_tail(raw_tail, _redact_assignments)
+            if raw_tail:  # the tail is the next command: its own secrets still need masking
+                tail = redact_shell_tail(raw_tail, tail_segment_fn(_redact_assignments, _redact_cli_secrets, None, False))
         if not _should_redact_assignment(groups[0], groups[-1], check_keyword=check_keyword):
             if raw_tail:  # the head stays as written; the tail is a new command, not part of the value
                 return m.group(0)[: -len(raw_tail)] + tail
@@ -1344,6 +1348,7 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     truncated key and could write it back as a dead credential (#35519)."""
     mask = _mask_token_nonreusable if mask_nonreusable else _mask_token
     if "=" in text:
+        text = mask_unclosed_span_assignments(text, mask, lambda k, v: _should_redact_assignment(k, v, check_keyword=True))
         text = redact_cookie_assignments(text, mask)
         if "://" not in text and _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+``
             text = redact_spaced_cfg_assignments(text, mask)        # value stops at a quoted value's space
